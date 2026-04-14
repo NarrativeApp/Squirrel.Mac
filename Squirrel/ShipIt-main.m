@@ -15,6 +15,8 @@
 
 #include <spawn.h>
 #include <sys/wait.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
 
 #import "NSError+SQRLVerbosityExtensions.h"
 #import "RACSignal+SQRLTransactionExtensions.h"
@@ -61,6 +63,28 @@ static BOOL setInstallationAttempts(NSString *applicationIdentifier, NSUInteger 
 static BOOL clearInstallationAttempts(NSString *applicationIdentifier) {
 	CFPreferencesSetValue((__bridge CFStringRef)SQRLShipItInstallationAttemptsKey, NULL, (__bridge CFStringRef)applicationIdentifier, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
 	return CFPreferencesSynchronize((__bridge CFStringRef)applicationIdentifier, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+}
+
+// Drain the Mach service port registered via MachServices in the launchd
+// job dictionary before exit(0) so launchd sees no outstanding demand and
+// does not immediately respawn the job. bootstrap_check_in transfers the
+// receive right into this task, but that alone is not sufficient: launchd
+// tracks demand independently of the port's lifetime, so the queued
+// trigger message must be explicitly dequeued. On failure exits the
+// message is intentionally left queued so the KeepAlive respawn is
+// demand-backed while the launchd domain is in on-demand-only mode.
+static void drainMachServicePort(const char *serviceName) {
+	mach_port_t port = MACH_PORT_NULL;
+	if (bootstrap_check_in(bootstrap_port, serviceName, &port) != KERN_SUCCESS) return;
+
+	struct {
+		mach_msg_header_t header;
+		uint8_t body[4096];
+	} msg;
+	while (mach_msg(&msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+	                0, sizeof(msg), port, 0, MACH_PORT_NULL) == KERN_SUCCESS) {
+		mach_msg_destroy(&msg.header);
+	}
 }
 
 // Waits for all instances of the target application (as described in the
@@ -206,12 +230,14 @@ static void installRequest(RACSignal *readRequestSignal, NSString *applicationId
 			if ([[error domain] isEqual:SQRLInstallerErrorDomain] && [error code] == SQRLInstallerErrorAppStillRunning) {
 				NSLog(@"Installation cancelled: %@", error);
 				clearInstallationAttempts(applicationIdentifier);
+				drainMachServicePort(applicationIdentifier.UTF8String);
 				exit(EXIT_SUCCESS);
 			} else {
 				NSLog(@"Installation error: %@", error);
 				exit(EXIT_FAILURE);
 			}
 		} completed:^{
+			drainMachServicePort(applicationIdentifier.UTF8String);
 			exit(EXIT_SUCCESS);
 		}];
 }
