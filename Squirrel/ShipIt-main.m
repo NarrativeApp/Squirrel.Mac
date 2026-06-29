@@ -174,7 +174,23 @@ static void installRequest(RACSignal *readRequestSignal, NSString *applicationId
 						if (@available(macOS 11.0, *)) {
 							NSLog(@"Attempting to launch app on 11.0 or higher");
 
-							NSString *exe = NSProcessInfo.processInfo.arguments[0];
+							// The relaunch helper is the ShipIt binary inside the freshly-installed
+							// bundle. Don't use NSProcessInfo.processInfo.arguments[0] (the path of
+							// the currently running ShipIt): when an update changes the bundle name,
+							// useUpdateBundleName has already renamed the bundle on disk by this
+							// point, so arguments[0] refers to the old, now-nonexistent path and
+							// posix_spawn fails with ENOENT - the update installs but the app never
+							// relaunches. Resolve ShipIt from the updated bundle, falling back to
+							// arguments[0] when the bundle name is unchanged.
+							NSString *exe = nil;
+							NSURL *squirrelFrameworkURL = [[NSBundle bundleWithURL:bundleURL].privateFrameworksURL URLByAppendingPathComponent:@"Squirrel.framework"];
+							if (squirrelFrameworkURL != nil) {
+								exe = [[NSBundle bundleWithURL:squirrelFrameworkURL] URLForResource:@"ShipIt" withExtension:nil].path;
+							}
+							if (exe == nil) {
+								exe = NSProcessInfo.processInfo.arguments[0];
+								NSLog(@"Could not locate ShipIt in updated bundle %@; falling back to %@", bundleURL, exe);
+							}
 							NSLog(@"Launching new ShipIt at %@ with instructions to launch %@", exe, bundleURL);
 
 							posix_spawnattr_t attr;
